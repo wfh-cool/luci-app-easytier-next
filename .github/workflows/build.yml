@@ -1,0 +1,126 @@
+name: Build-OpenWrt-EasyTier
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（留空仅构建）'
+        required: false
+        default: ''
+      text:
+        description: '附加发布说明'
+        required: false
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}-${{ matrix.sdk }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ['25.12.2']
+        arch:
+          - aarch64_cortex-a53
+          - arm_cortex-a7_neon-vfpv4
+          - mipsel_24kc
+          - x86_64
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set EasyTier package hash from upstream SHA256SUMS
+        shell: python
+        env:
+          SDK_ARCH: ${{ matrix.arch }}
+        run: |
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          makefile = Path('easytier-next/Makefile')
+          source = makefile.read_text()
+          version = re.search(r'^PKG_VERSION:=\$\(or \$\(EASYTIER_VERSION\),([\d.]+)\)$', source, re.M)
+          if not version or source.count('PKG_HASH:=skip') != 1:
+              raise SystemExit('Check PKG_VERSION and PKG_HASH in easytier-next/Makefile')
+
+          # Match APP_ARCH in easytier-next/Makefile, including x86_64.
+          arch = os.environ['SDK_ARCH']
+          arch = arch if arch == 'x86_64' else arch.split('_', 1)[0]
+          tag = 'v' + version.group(1)
+          archive = f'easytier-linux-{arch}-{tag}.zip'
+          url = f'https://github.com/EasyTier/EasyTier/releases/download/{tag}/SHA256SUMS'
+          sums = subprocess.check_output(['curl', '-fsSL', '--retry', '3', url], text=True)
+          hashes = [line.split()[0] for line in sums.splitlines()
+                    if re.fullmatch(r'[0-9a-fA-F]{64}\s+\*?(?:\./)?' + re.escape(archive), line.strip())]
+          if len(hashes) != 1:
+              raise SystemExit(f'Expected one SHA256 entry for {archive} in {url}')
+          print(f'{archive}: {hashes[0]}')
+          makefile.write_text(source.replace('PKG_HASH:=skip', 'PKG_HASH:=' + hashes[0].lower()))
+
+      - name: Build EasyTier Next and LuCI packages
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: ${{ matrix.arch }}-${{ matrix.sdk }}
+          FEEDNAME: packages_ci
+          PACKAGES: easytier-next luci-app-easytier-next
+          NO_REFRESH_CHECK: 1
+          NO_SHFMT_CHECK: 1
+          V: s
+
+      - name: Collect packages
+        shell: bash
+        run: |
+          cd "bin/packages/${{ matrix.arch }}/packages_ci"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp easytier-next-[0-9]*.apk luci-app-easytier-next-*.apk "$GITHUB_WORKSPACE/dist/"
+          for file in luci-i18n-easytier-next-*.apk; do
+            if [[ -f "$file" ]]; then cp "$file" "$GITHUB_WORKSPACE/dist/"; fi
+          done
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.arch }}-${{ matrix.sdk }}
+          path: dist/*.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    runs-on: ubuntu-latest
+    needs: build
+    if: inputs.tag != ''
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Package each architecture
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p release
+          for dir in artifacts/*; do
+            zip -j "release/EasyTier-next-${TAG//\//-}-${dir##*/}.zip" "$dir"/*.apk
+          done
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: release/*.zip
+          body: |
+            OpenWrt 25.12.2 · EasyTier Next
+            请下载对应架构的 ZIP，解压后在路由器上安装核心包、LuCI 插件及所需语言包。
+
+            ${{ inputs.text }}
